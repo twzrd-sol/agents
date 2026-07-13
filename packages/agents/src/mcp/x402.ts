@@ -48,6 +48,17 @@ export type { FacilitatorConfig } from "@x402/core/server";
 export type { ClientEvmSigner } from "@x402/evm";
 
 /**
+ * Context passed to the beforePayment callback.
+ * Allows consumers to inspect or abort a payment before the payload is created.
+ */
+export interface BeforePaymentContext {
+  /** The payment requirements selected for this transaction */
+  selectedRequirements: PaymentRequirements[];
+  /** The resource URL being accessed */
+  resourceUrl: string;
+}
+
+/**
  * Map of legacy v1 network names to CAIP-2 identifiers.
  * Allows backward compatibility with v1 config.
  */
@@ -329,6 +340,16 @@ export type X402ClientConfig = {
   version?: number;
   /** Confirmation callback for payment approval */
   confirmationCallback?: (payment: PaymentRequirements[]) => Promise<boolean>;
+  /**
+   * Called after scheme registration but before payment payload creation.
+   * Return `{ abort: true, reason?: string }` to abort the payment.
+   * An unhandled throw also aborts payment (fail-closed).
+   */
+  beforePayment?: (
+    ctx: BeforePaymentContext
+  ) => Promise<
+    { abort: true; reason?: string } | { abort?: false } | void
+  >;
 };
 
 export function withX402Client<T extends MCPClient>(
@@ -450,6 +471,21 @@ export function withX402Client<T extends MCPClient>(
           | Record<string, unknown>
           | undefined
       };
+
+      // beforePayment hook: inspect/abort before payload creation (fail-closed)
+      if (x402Config.beforePayment) {
+        try {
+          const decision = await x402Config.beforePayment({
+            selectedRequirements: accepts,
+            resourceUrl: paymentRequiredResponse.resource?.url ?? "",
+          });
+          if (decision && decision.abort) {
+            return { isError: true, content: [{ type: "text", text: decision.reason ?? "Payment aborted" }] };
+          }
+        } catch (err) {
+          return { isError: true, content: [{ type: "text", text: `Payment aborted: ${String(err)}` }] };
+        }
+      }
 
       // Create the payment payload using the v2 x402 client
       let paymentPayload: PaymentPayload;

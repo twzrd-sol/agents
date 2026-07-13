@@ -96,6 +96,23 @@ This follows the [x402 MCP transport specification](https://github.com/coinbase/
 2. **Payment payload** — client retries with payment in `_meta["x402/payment"]`
 3. **Settlement** — server confirms in `_meta["x402/payment-response"]`
 
+### `beforePayment` hook
+
+`X402ClientConfig` supports an optional `beforePayment(ctx)` callback that fires before payment payload creation:
+
+```typescript
+withX402Client(mcpClient, {
+  account,
+  beforePayment: async (ctx) => {
+    if (ctx.resourceUrl.includes("premium")) {
+      return { abort: true, reason: "Premium tools disabled" };
+    }
+  },
+});
+```
+
+Return `{ abort: true, reason?: string }` to block; `void` or `{ abort: false }` to proceed. Unhandled throws abort (fail-closed).
+
 ## Related examples
 
 - [`mcp`](../mcp/) — stateful MCP server (no payments)
