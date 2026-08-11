@@ -38,6 +38,19 @@ import { registerExactEvmScheme as registerServerEvmScheme } from "@x402/evm/exa
 import { registerExactEvmScheme as registerClientEvmScheme } from "@x402/evm/exact/client";
 import type { ClientEvmSigner } from "@x402/evm";
 
+// v2 imports from @x402/svm (optional peer dep — see package.json peerDependenciesMeta)
+import { registerExactSvmScheme as registerServerSvmScheme } from "@x402/svm/exact/server";
+import { registerExactSvmScheme as registerClientSvmScheme } from "@x402/svm/exact/client";
+import type { ClientSvmSigner } from "@x402/svm";
+// Canonical discriminator from @solana/kit (re-exported from @solana/signers)
+// rather than a hand-rolled method check: an earlier duck-type here checked
+// only signTransactions/modifyAndSignTransactions and missed the third
+// TransactionSigner union member, TransactionSendingSigner, which exposes
+// only signAndSendTransactions — that signer would have silently fallen
+// through to the EVM branch and failed at runtime. isTransactionSigner()
+// checks all three shapes correctly.
+import { isTransactionSigner } from "@solana/kit";
+
 // Re-export commonly used types for consumer convenience
 export type {
   PaymentRequirements,
@@ -46,6 +59,7 @@ export type {
 } from "@x402/core/types";
 export type { FacilitatorConfig } from "@x402/core/server";
 export type { ClientEvmSigner } from "@x402/evm";
+export type { ClientSvmSigner } from "@x402/svm";
 
 /**
  * Map of legacy v1 network names to CAIP-2 identifiers.
@@ -55,7 +69,9 @@ const LEGACY_NETWORK_MAP: Record<string, string> = {
   "base-sepolia": "eip155:84532",
   base: "eip155:8453",
   ethereum: "eip155:1",
-  sepolia: "eip155:11155111"
+  sepolia: "eip155:11155111",
+  solana: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+  "solana-devnet": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
 };
 
 /**
@@ -76,10 +92,23 @@ export type X402Config = {
    * Accepts both legacy names ("base-sepolia") and CAIP-2 format ("eip155:84532").
    */
   network: string;
-  /** Payment recipient address */
-  recipient: `0x${string}`;
+  /**
+   * Payment recipient address. EVM: `0x${string}`. SVM: base58-encoded
+   * Solana address (widened from the original EVM-only literal type in
+   * https://github.com/cloudflare/agents/issues/1863 — a Solana `payTo`
+   * never typechecked against `` `0x${string}` ``, only runtime-rejected
+   * once the facilitator saw an unregistered scheme).
+   */
+  recipient: `0x${string}` | string;
   /** Facilitator configuration. Defaults to https://x402.org/facilitator */
   facilitator?: FacilitatorConfig;
+  /**
+   * Optional Solana RPC endpoint used to embed a recent blockhash in the SVM
+   * 402 challenge (`extra.recentBlockhash`). When omitted, the SVM scheme
+   * still registers but the client must fetch its own recent blockhash.
+   * No effect on EVM-network configs.
+   */
+  svmRpcUrl?: string;
   /** @deprecated No longer used in v2. The protocol version is determined automatically. */
   version?: number;
 };
@@ -108,6 +137,14 @@ export function withX402<T extends McpServer>(
   const facilitatorClient = new HTTPFacilitatorClient(facilitatorConfig);
   const resourceServer = new x402ResourceServer(facilitatorClient);
   registerServerEvmScheme(resourceServer);
+  // Additive, same pattern as #1863's Stellar registration: registering the
+  // SVM scheme is inert for EVM-network configs (buildPaymentRequirements
+  // looks up the scheme matching the *requested* network) and requires no
+  // branch here — only server-side registration is unconditional; client-side
+  // signer selection is what actually decides which scheme is used per call.
+  registerServerSvmScheme(resourceServer, {
+    rpcUrl: cfg.svmRpcUrl
+  });
 
   // Lazy initialization: fetch supported kinds from facilitator on first use
   let initPromise: Promise<void> | null = null;
@@ -310,12 +347,38 @@ export interface X402AugmentedClient {
   ): Promise<CallToolResult>;
 }
 
+/**
+ * Distinguishes an SVM `TransactionSigner` (from `@solana/kit`) from an EVM
+ * `ClientEvmSigner` (from viem). `@x402/svm` does not currently export an
+ * `isClientSvmSigner` guard the way `@x402/stellar` exports
+ * `isClientStellarSigner` (see #1863), so this uses `@solana/kit`'s own
+ * `isTransactionSigner()` — which correctly covers all three
+ * `TransactionSigner` union shapes (`TransactionModifyingSigner`,
+ * `TransactionPartialSigner`, `TransactionSendingSigner`, exposing
+ * `modifyAndSignTransactions` / `signTransactions` / `signAndSendTransactions`
+ * respectively) rather than hand-checking method names, which would
+ * otherwise miss the `signAndSendTransactions`-only shape.
+ */
+function isSvmSigner(
+  account: ClientEvmSigner | ClientSvmSigner
+): account is ClientSvmSigner {
+  // Cast through the function's own parameter type rather than a bare
+  // Record<string, unknown>, which drops the required `address` field
+  // isTransactionSigner's signature demands (TS2741) - both union members
+  // of `account` already carry an `address: string` at runtime, so this
+  // is a type-level formality, not a behavior change.
+  return isTransactionSigner(
+    account as unknown as Parameters<typeof isTransactionSigner>[0]
+  );
+}
+
 export type X402ClientConfig = {
   /**
-   * EVM account/signer for signing payment authorizations.
-   * Use `privateKeyToAccount()` from viem/accounts to create one.
+   * Account/signer for signing payment authorizations. EVM: use
+   * `privateKeyToAccount()` from viem/accounts. SVM: a `TransactionSigner`
+   * from `@solana/kit` (e.g. via `createKeyPairSignerFromBytes`).
    */
-  account: ClientEvmSigner;
+  account: ClientEvmSigner | ClientSvmSigner;
   /**
    * Preferred network identifier (optional).
    * Accepts both legacy names ("base-sepolia") and CAIP-2 format ("eip155:84532").
@@ -339,9 +402,17 @@ export function withX402Client<T extends MCPClient>(
 
   const maxPaymentValue = x402Config.maxPaymentValue ?? BigInt(100_000); // 0.10 USDC
 
-  // Create v2 x402 payment client with EVM scheme support
+  // Create v2 x402 payment client. Branches on signer type — a single
+  // `account` can't be dual-registered, and registration is keyed by
+  // network, so exactly one scheme registers per client (same shape as
+  // #1863's `isClientStellarSigner` branch, using the local duck-type guard
+  // above since @x402/svm doesn't yet export an equivalent).
   const paymentClient = new x402Client();
-  registerClientEvmScheme(paymentClient, { signer: account });
+  if (isSvmSigner(account)) {
+    registerClientSvmScheme(paymentClient, { signer: account });
+  } else {
+    registerClientEvmScheme(paymentClient, { signer: account });
+  }
 
   // If a preferred network is specified, register a policy to prefer it
   if (x402Config.network) {
