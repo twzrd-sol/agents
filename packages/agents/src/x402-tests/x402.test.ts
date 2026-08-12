@@ -38,6 +38,22 @@ vi.mock("@x402/evm/exact/client", () => ({
   registerExactEvmScheme: vi.fn()
 }));
 
+// @x402/svm ships the same registerExactSvmScheme(server|client, config)
+// convenience function shape as @x402/evm (unlike @x402/stellar, which has
+// no equivalent per #1863 — that's why this mock needs no extra `register:
+// vi.fn()` scaffolding on mockResourceServer the way a Stellar patch would).
+vi.mock("@x402/svm/exact/server", () => ({
+  registerExactSvmScheme: vi.fn()
+}));
+
+vi.mock("@x402/svm/exact/client", () => ({
+  registerExactSvmScheme: vi.fn()
+}));
+
+import { registerExactSvmScheme as mockRegisterServerSvmScheme } from "@x402/svm/exact/server";
+import { registerExactSvmScheme as mockRegisterClientSvmScheme } from "@x402/svm/exact/client";
+import { registerExactEvmScheme as mockRegisterClientEvmScheme } from "@x402/evm/exact/client";
+
 import {
   normalizeNetwork,
   withX402,
@@ -107,6 +123,23 @@ const mockSigner = {
   signTypedData: vi.fn()
 };
 
+// A TransactionModifyingSigner shape (one of @solana/kit's three
+// TransactionSigner union members) — recognized by isSvmSigner() via the
+// real @solana/kit isTransactionSigner(), not a hand-rolled check.
+const mockSvmSigner = {
+  address: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+  modifyAndSignTransactions: vi.fn()
+};
+
+// A TransactionSendingSigner shape — the union member a naive
+// method-name-only duck-type guard would miss (it exposes neither
+// signTransactions nor modifyAndSignTransactions). Regression coverage for
+// exactly that gap.
+const mockSvmSendingSigner = {
+  address: "5MvYuMzYxWAf7YvFV6vHFtQtb8p9BQm2h5cq1ovtqEwF",
+  signAndSendTransactions: vi.fn()
+};
+
 // =============================================================
 // normalizeNetwork
 // =============================================================
@@ -153,6 +186,39 @@ describe("withX402", () => {
 
     expect(augmented.paidTool).toBeDefined();
     expect(typeof augmented.paidTool).toBe("function");
+  });
+
+  it("registers both the EVM and SVM schemes unconditionally, and accepts a base58 SVM recipient", () => {
+    const server = createMockMcpServer();
+    withX402(server, {
+      network: "solana",
+      recipient: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
+    });
+
+    // Both schemes register regardless of the configured network — additive,
+    // same as #1863's Stellar registration. Only one is ever *used* per
+    // payment, decided by buildPaymentRequirements() matching the requested
+    // network at call time, not by anything gated here.
+    expect(mockRegisterServerSvmScheme).toHaveBeenCalledWith(
+      mockResourceServer,
+      expect.objectContaining({ rpcUrl: undefined })
+    );
+  });
+
+  it("passes svmRpcUrl through to the SVM scheme registration", () => {
+    const server = createMockMcpServer();
+    withX402(server, {
+      network: "solana",
+      recipient: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+      svmRpcUrl: "https://api.mainnet-beta.solana.com"
+    });
+
+    expect(mockRegisterServerSvmScheme).toHaveBeenCalledWith(
+      mockResourceServer,
+      expect.objectContaining({
+        rpcUrl: "https://api.mainnet-beta.solana.com"
+      })
+    );
   });
 
   it("registers a tool with correct metadata via paidTool", () => {
@@ -660,6 +726,53 @@ describe("withX402", () => {
 describe("withX402Client", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("registers the EVM scheme for an EVM (0x-address) signer", () => {
+    const client = createMockMcpClient();
+    withX402Client(client, {
+      account: mockSigner as unknown as X402ClientConfig["account"]
+    });
+
+    expect(mockRegisterClientEvmScheme).toHaveBeenCalledWith(
+      mockPaymentClient,
+      { signer: mockSigner }
+    );
+    expect(mockRegisterClientSvmScheme).not.toHaveBeenCalled();
+  });
+
+  it("registers the SVM scheme for an SVM (base58-address) signer", () => {
+    const client = createMockMcpClient();
+    withX402Client(client, {
+      account: mockSvmSigner as unknown as X402ClientConfig["account"]
+    });
+
+    expect(mockRegisterClientSvmScheme).toHaveBeenCalledWith(
+      mockPaymentClient,
+      { signer: mockSvmSigner }
+    );
+    expect(mockRegisterClientEvmScheme).not.toHaveBeenCalled();
+  });
+
+  it("registers the SVM scheme for a TransactionSendingSigner (signAndSendTransactions-only shape)", () => {
+    // Regression coverage: a method-name-only duck-type that checks for
+    // signTransactions/modifyAndSignTransactions but not
+    // signAndSendTransactions would misclassify this signer as EVM, fall
+    // through to registerClientEvmScheme, and fail at runtime the first
+    // time it tried to sign (EVM signers don't implement any of the three
+    // SVM methods). isSvmSigner() must catch this via the real
+    // @solana/kit isTransactionSigner(), which covers all three
+    // TransactionSigner union shapes.
+    const client = createMockMcpClient();
+    withX402Client(client, {
+      account: mockSvmSendingSigner as unknown as X402ClientConfig["account"]
+    });
+
+    expect(mockRegisterClientSvmScheme).toHaveBeenCalledWith(
+      mockPaymentClient,
+      { signer: mockSvmSendingSigner }
+    );
+    expect(mockRegisterClientEvmScheme).not.toHaveBeenCalled();
   });
 
   it("wraps listTools to append payment cost info", async () => {
